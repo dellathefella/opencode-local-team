@@ -9,6 +9,7 @@ async function host() {
     state = new Map(),
     profiles = new Map()
   const removed: string[] = []
+  const notices: string[] = []
   let current: any
   const ctx = {
     location: { directory: process.cwd() },
@@ -17,6 +18,9 @@ async function host() {
       hook: (k: string, fn: any) => hooks.set(k, fn),
       get: async () => ({ agent: "build", location: { directory: process.cwd() } }),
       switchModel: async () => {},
+      synthetic: async ({ description }: any) => {
+        notices.push(description)
+      },
       prompt: async (input: any) => {
         current = input
       },
@@ -49,21 +53,75 @@ async function host() {
   async function dispatch(text: string, command?: string, agent = "build", model = "main") {
     current = { text }
     if (command) await commands.get(command).execute({ sessionID: "s", prompt: { text } })
-    const admitted = { messageID: "m", metadata: current.metadata, prompt: { text } }
+    const admitted = { sessionID: "s", messageID: "m", metadata: current.metadata, prompt: { text } }
     await hooks.get("prompt")(admitted)
     const event = {
       sessionID: "s",
       model: { providerID: "local", id: model },
       agent,
       system: [],
+      options: {},
       messages: [{ role: "user", metadata: admitted.metadata, content: [{ type: "text", text }] }],
-      tools: { read: {}, local_team: {}, shell: {}, edit: {}, subagent: {}, execute: {} },
+      tools: {
+        read: {},
+        local_team: {},
+        team_wait: {},
+        team_cancel: {},
+        shell: {},
+        edit: {},
+        subagent: {},
+        execute: {},
+      },
     }
     await hooks.get("context")(event)
     return Object.keys(event.tools)
   }
-  return { dispatch, hooks, profiles, state, removed }
+  return { dispatch, hooks, profiles, state, removed, commands, ctx, notices, prompt: () => current }
 }
+
+test("help lists commands and status/stop operate while a worker is running", async () => {
+  const { dispatch, commands, hooks, ctx, notices, prompt, state } = await host()
+  const command = (name: string, text = "", sessionID = "s") =>
+    commands.get(name).execute({ sessionID, prompt: { text } })
+  await command("team-help")
+  for (const key of commands.keys()) assert.ok(prompt().text.includes(`/${key}`))
+  assert.match(prompt().text, /--max-tokens/)
+  await dispatch("Review the entire codebase")
+  let started!: () => void
+  const ready = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  const interrupted: string[] = []
+  Object.assign(ctx.session, {
+    wait: async (_: unknown, { signal }: any) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason))
+        started()
+      }),
+    interrupt: async ({ sessionID }: any) => {
+      interrupted.push(sessionID)
+    },
+  })
+  const context = {
+    sessionID: "s",
+    agent: "build",
+    signal: new AbortController().signal,
+    progress: async () => {},
+  }
+  const run = hooks.get("local_team")({ tasks: [{ goal: "inspect", files: [] }] }, context)
+  await ready
+  await command("team-stop", "", "other")
+  assert.deepEqual(interrupted, [])
+  await command("team-status")
+  assert.match(notices.at(-1)!, /w1 scout #1: Running other\/small/)
+  assert.match((await run).content, /team_wait/)
+  await assert.rejects(hooks.get("team_cancel")({ target: "all" }, { ...context, agent: "local-team-scout" }))
+  await command("team-stop")
+  assert.match((await hooks.get("team_wait")({}, context)).content, /Cancelled by user/)
+  assert.deepEqual(interrupted, ["worker"])
+  assert.equal(state.get("stats-s").agents[0].state, "Cancelled")
+  assert.equal(state.get("stats-s").outcome, "cancelled")
+})
 
 test("automatic and explicit modes, step limits, plan protection and solo override", async () => {
   const { dispatch, profiles, state } = await host()

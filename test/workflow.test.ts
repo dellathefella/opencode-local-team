@@ -183,6 +183,24 @@ test("a queue timeout never shifts work to the rescue model", async (t) => {
   assert.equal(git("status", "--porcelain"), "")
 })
 
+test("duplicate research runs once and repeated identical failures stop before rescue", async (t) => {
+  const { run, controller, git } = await fixture(t)
+  const stats = newStats()
+  await runTeam({ ...run, tasks: Array(2).fill({ goal: "inspect", files: [] }) }, stats)
+  assert.equal(stats.duplicates, 1)
+  assert.equal(stats.calls, 1)
+  const failed = newStats()
+  run.stop = () => controller.abort()
+  run.check = async () => {
+    throw Error("identical failure")
+  }
+  await assert.rejects(runTeam(run, failed), /identical failure/)
+  assert.equal(failed.checks, 2)
+  assert.equal(failed.escalations, 0)
+  assert.equal(failed.outcome, "cancelled")
+  assert.equal(git("status", "--porcelain"), "")
+})
+
 test("changes to the original during verification survive and block application", async (t) => {
   const { run } = await fixture(t)
   run.check = async () => {

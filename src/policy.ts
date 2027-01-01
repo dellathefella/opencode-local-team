@@ -1,7 +1,8 @@
 import { parsePools } from "./pressure.js"
+import { generation, limits, type Generation } from "./generation.js"
 
 export type Mode = "solo" | "team" | "swarm"
-export type Task = { goal: string; files: string[] }
+export type Task = { goal: string; files: string[] } & Generation
 export type Model = { providerID: string; id: string; variant?: string }
 export const roles = { scout: 12, coder: 35, tester: 20, reviewer: 15, rescue: 40 }
 export type Role = keyof typeof roles
@@ -31,6 +32,8 @@ export function options(input: Record<string, unknown>) {
     throw new Error('check must be an argv array, e.g. ["node", "--test"]')
   const team = number("teamSize", 4, 1, 6)
   const settings = {
+    generation: limits(input.generation),
+    checkIn: number("checkInSeconds", 60, 1, 3600) * 1000,
     failover: input.failover === true,
     pools: parsePools(input.pools),
     lead: model(input.lead),
@@ -123,7 +126,7 @@ export function validatePlan(value: unknown, max: number): Task[] {
       owners.add(key)
       return file
     })
-    return { goal: task.goal.trim(), files }
+    return { goal: task.goal.trim(), files, ...generation(task) }
   })
 }
 

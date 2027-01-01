@@ -52,7 +52,11 @@ The built plugin uses only Node built-ins at runtime. For a standalone installat
 | `/solo <task>` | Normal lead tools and existing OpenCode permissions. Skips the team controller. |
 | `/team <task>` | Up to `teamSize` independent assignments. |
 | `/swarm <task>` | Up to `swarmSize` assignments, useful for repository-wide analysis. |
-| `/team-stats` | Ask the model to summarize the latest run's counters for this session. |
+| `/team-status` | Show the current phase, worker IDs, roles, queue reasons, timing and completed worker metrics. |
+| `/team-stop` | Cancel the active run in this session, including queued jobs. |
+| `/team-stop w3` | Cancel a worker by the ID shown in `/team-status`. |
+| `/team-stats` | Summarize the latest completed run and its per-worker metrics. |
+| `/team-help` | List commands, current limits and examples. |
 
 The mode applies to one request. The registered task commands select the configured lead model, which remains selected. A literal `/team`, `/swarm` or `/solo` prefix in `opencode run` also works when the lead is already selected.
 
@@ -61,6 +65,41 @@ Automatic routing uses conservative English matching. For example, “Implement 
 To request the team explicitly, start the message with `/team` or `/swarm`. Asking for a model by name does not force team mode. Calls through OpenCode's built-in `subagent` tool run outside this plugin's queue and verification workflow.
 
 The lead can inspect files and ask questions. In team mode, `local_team` is its only implementation tool. OpenCode still controls model turns: a lead can answer with text or ask for clarification without submitting a plan. A run starts when the lead calls the tool with a valid plan. Routing is a convenience, not an authorization boundary.
+
+## Supervision and cancellation
+
+After permission checks, the lead gets a progress update every `checkInSeconds` (default 60) during long runs. Workers continue in their worktrees while the lead decides whether to call `team_wait` or `team_cancel` with `target: "all"` or a worker ID. Only the owning lead session has those controls. Each check-in uses a model turn. If the lead stops responding and goes idle, the plugin cancels outstanding work. A reviewed patch waits until the lead resumes supervision before applying.
+
+Use `/team-stop` for immediate cancellation or press **Esc** in the lead session. Stopping a scout skips its report. Stopping a writer, reviewer or tester blocks the entire patch without retry. Completed edits already applied to the checkout remain in place. While waiting for a permission decision, dismiss the pending approval as well.
+
+An explicit stop or replacement such as “scratch that” in a steering message cancels the current run. Other steering messages prompt a check-in so the lead can decide whether to cancel. Queued follow-up prompts wait their turn. Identical research assignments share one scout. Two consecutive identical failure messages stop the run before rescue. A different second failure still allows rescue.
+
+## Thinking and response limits
+
+```text
+/solo --thinking low --max-tokens 2048 Explain the parser.
+/team --thinking high --max-tokens 8192 Add regression tests for the parser and CLI.
+/swarm --thinking auto Review the entire repository.
+```
+
+Place flags before the task. `--thinking` accepts `auto`, `none`, `minimal`, `low`, `medium`, `high` or `xhigh`. Providers interpret effort differently. `auto` allows the lead to choose `thinking` and `maxTokens` per assignment for its scout and writer. A specific user effort takes precedence. Without an override, role defaults apply, then the selected model's settings. The smallest configured token cap wins. It limits each generation, including reasoning, across tool steps and failover attempts; it is not a total budget for the run. Very low limits can truncate tool calls.
+
+Optional `generation` settings inside plugin options:
+
+```json
+{
+  "generation": {
+    "lead": { "maxTokens": 16384 },
+    "scout": { "thinking": "low", "maxTokens": 4096 },
+    "coder": { "thinking": "medium", "maxTokens": 16384 },
+    "reviewer": { "thinking": "high", "maxTokens": 8192 },
+    "tester": { "thinking": "medium", "maxTokens": 8192 },
+    "rescue": { "thinking": "high", "maxTokens": 16384 }
+  }
+}
+```
+
+`/solo` keeps normal model settings unless flags are supplied. The plugin passes generation options to OpenCode; the endpoint must support them. Per-worker records contain model attempts, role, assignment number, requested overrides, wait and run time, reported input, output, reasoning and cache tokens, and first-token latency when available. Estimated tokens per second use timed assistant steps from first token to end of streaming. Incomplete or interrupted steps may have no usage data. These records exclude prompts, filenames and report text. OpenCode still records its own conversation history.
 
 ## Adaptive worker queue
 
@@ -147,6 +186,8 @@ Without a fixed `check`, the lead must select an approval-gated preset for edits
 | `check` | unset | Fixed verification command as an argument array |
 | `pools` | unset | Provider IDs mapped to adaptive queue settings |
 | `failover` | `false` | Allow the two configured providers to cover outages |
+| `checkInSeconds` | `60` | Seconds between lead decisions during long runs (1–3600) |
+| `generation` | unset | Optional per-role `thinking` and `maxTokens` settings |
 
 Worker step limits: scout 12, coder 35, reviewer 15, tester 20, lead-model rescue 40. The primary agent retains its own step limit. Assignment limits apply per run, with one active team per checkout in a plugin runtime. The capacity queue coordinates inference; checkout locks remain local to each runtime. Avoid editing the original checkout during a run.
 

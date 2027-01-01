@@ -4,12 +4,15 @@ import { promisify } from "node:util"
 import { applyReviewed, assertNoSymlinkComponents, createWorkspace } from "./workspace.js"
 import { pass, type Role, type Settings, type Task } from "./policy.js"
 import { CapacityError, type QueueStats } from "./queue.js"
+import type { Generation } from "./generation.js"
 
 export type Assignment = {
   role: Role
   directory: string
   files: string[]
   prompt: string
+  generation?: Generation
+  assignment?: number
   signal: AbortSignal
 }
 export type Run = {
@@ -22,9 +25,12 @@ export type Run = {
   check?(directory: string, signal: AbortSignal): Promise<void>
   authorize(files: string[]): Promise<void>
   progress(status: string): Promise<void>
+  beforeApply?(): Promise<void>
+  stop?(reason: string): void
 }
 export type Stats = QueueStats & {
   failovers: number
+  duplicates: number
   calls: number
   retries: number
   escalations: number
@@ -35,6 +41,7 @@ export type Stats = QueueStats & {
 }
 export const newStats = (): Stats => ({
   failovers: 0,
+  duplicates: 0,
   queued: 0,
   queueMs: 0,
   calls: 0,
@@ -82,10 +89,24 @@ export async function runTeam(run: Run, stats: Stats) {
   const files = run.tasks.flatMap((t) => t.files)
   if (busy.has(root)) throw new Error("This checkout already has an active team")
   busy.add(root)
-  const call = async (role: Role, directory: string, prompt: string, owned: string[] = []) => {
+  const call = async (
+    role: Role,
+    directory: string,
+    prompt: string,
+    owned: string[] = [],
+    generation?: Task,
+  ) => {
     signal.throwIfAborted()
     stats.calls++
-    const result = await run.worker({ role, directory, prompt, files: owned, signal })
+    const result = await run.worker({
+      role,
+      directory,
+      prompt,
+      files: owned,
+      signal,
+      generation,
+      ...(generation && { assignment: run.tasks.indexOf(generation) + 1 }),
+    })
     signal.throwIfAborted()
     if (!result.trim()) throw new Error(`${role} returned no report`)
     if ((role === "reviewer" || role === "tester") && !pass(result))
@@ -100,18 +121,29 @@ export async function runTeam(run: Run, stats: Stats) {
     for (const file of files) await assertNoSymlinkComponents(root, file)
     const base = files.length ? (await git("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim() : ""
     await run.progress(`Exploring ${run.tasks.length} assignment(s)`)
+    const scouts = new Map<string, Promise<string>>()
     const notes = await together(
-      run.tasks.map((t) =>
-        call(
+      run.tasks.map((t) => {
+        const key = JSON.stringify(t)
+        const previous = scouts.get(key)
+        if (previous) {
+          stats.duplicates++
+          return previous
+        }
+        const job = call(
           "scout",
           root,
           `Inspect this task. Report relevant files, contracts and test cases. Do not edit.\n${t.goal}\nFiles: ${t.files.join(", ")}`,
-        ),
-      ),
+          [],
+          t,
+        )
+        scouts.set(key, job)
+        return job
+      }),
     )
     if (!files.length) {
       stats.outcome = "read-only"
-      return notes.join("\n\n")
+      return [...new Set(notes)].join("\n\n")
     }
     const write = async (task: Task, note: string, role: Role, feedback: string) => {
       const ws = await createWorkspace(root)
@@ -129,6 +161,7 @@ export async function runTeam(run: Run, stats: Stats) {
             feedback,
           ].join("\n"),
           task.files,
+          task,
         )
         const patch = await ws.diff(task.files)
         if (!patch.trim()) throw new Error("No edits produced: " + report)
@@ -138,6 +171,7 @@ export async function runTeam(run: Run, stats: Stats) {
       }
     }
     let feedback = ""
+    let lastFailure = ""
     for (let attempt = 0; attempt < 3; attempt++) {
       signal.throwIfAborted()
       const role = attempt === 2 ? "rescue" : "coder"
@@ -186,11 +220,19 @@ export async function runTeam(run: Run, stats: Stats) {
       } catch (error) {
         signal.throwIfAborted()
         if (attempt === 2 || error instanceof CapacityError) throw error
-        feedback = `Previous attempt failed. Start fresh and correct this issue:\n${message(error)}`
+        const failure = message(error)
+        if (failure && failure === lastFailure && run.stop) {
+          run.stop("Two consecutive attempts failed identically")
+          throw error
+        }
+        lastFailure = failure
+        feedback = `Previous attempt failed. Start fresh and correct this issue:\n${failure}`
         continue
       } finally {
         await candidate.close()
       }
+      signal.throwIfAborted()
+      await run.beforeApply?.()
       signal.throwIfAborted()
       await applyReviewed(root, base, patch, signal)
       stats.outcome = "applied"

@@ -49,6 +49,12 @@ export function decide(body) {
   const role = roleOf(text)
   const model = String(body.model ?? "")
 
+  if (body.tools?.some((t) => t.function.name === "team_wait")) {
+    if (/cancel checkpoint/i.test(text))
+      return { kind: "tool", name: "team_cancel", arguments: { target: "all" } }
+    return { kind: "tool", name: "team_wait", arguments: {} }
+  }
+
   if (role === "SCOUT") return { kind: "text", content: "Use hello.txt" }
   if (role === "REVIEWER" || role === "TESTER") return { kind: "text", content: "PASS" }
   if (role === "CODER") {

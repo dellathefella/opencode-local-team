@@ -58,6 +58,11 @@ prefill and decode, followed by recovery. The first team worker must wait
 for two healthy, prefill-free decode windows. Direct chat and
 `/solo` must leave the metrics endpoint untouched.
 
+One run has the lead cancel while queued, before inference starts. Another
+returns control to the supervising lead for `team_wait` and completes the
+edit. Both provider adapters are checked for transmitted reasoning effort
+and per-response token limits, including a lower scout cap.
+
 The plugin scenarios verify ordinary chat and a literal `/solo` override, the
 lead and worker tool lists, both independent review roles, the final unstaged
 edit in the original checkout and removal of temporary worktrees. The CLI

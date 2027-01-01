@@ -52,7 +52,7 @@ async function git(cwd, ...args) {
   ).stdout
 }
 
-async function makeFixture({ withPlugin, baseUrl, secondUrl }) {
+async function makeFixture({ withPlugin, baseUrl, secondUrl, pluginOptions }) {
   const root = await mkdtemp(path.join(tmpdir(), "opencode-local-team-smoke-"))
   const home = path.join(root, "home")
   const xdg = {
@@ -109,6 +109,7 @@ async function makeFixture({ withPlugin, baseUrl, secondUrl }) {
       },
     }
     config.plugins = [{ package: REPO_ROOT, options: { ...PLUGIN_OPTIONS, pools } }]
+    Object.assign(config.plugins[0].options, pluginOptions)
     if (secondUrl) {
       config.providers.mock.package = "aisdk:@ai-sdk/openai-compatible"
       config.providers.alt = { ...config.providers.mock, name: "Alternate", settings: { baseURL: secondUrl } }
@@ -225,12 +226,21 @@ async function testMockOnly() {
   }
 }
 
-async function runScenario({ name, withPlugin, prompt, model, expectInStdout, expectRequests, verify }) {
+async function runScenario({
+  name,
+  withPlugin,
+  prompt,
+  model,
+  expectInStdout,
+  expectRequests,
+  verify,
+  pluginOptions,
+}) {
   const server = createMockServer()
   let fixture
   try {
     await new Promise((r) => server.once("listening", r))
-    fixture = await makeFixture({ withPlugin, baseUrl: mockBaseUrl(server) })
+    fixture = await makeFixture({ withPlugin, baseUrl: mockBaseUrl(server), pluginOptions })
     const result = await runOpencode({ project: fixture.project, env: fixture.env, prompt, model })
     check(!result.timedOut, `${name}: opencode timed out after ${TIMEOUT_MS}ms`)
     check(
@@ -250,7 +260,7 @@ async function runScenario({ name, withPlugin, prompt, model, expectInStdout, ex
       )
     }
     await verify?.(fixture, server.requests)
-    if (!server.requests.some((r) => r.model === "worker"))
+    if (!server.requests.some((r) => r.decision.name === "local_team"))
       check(server.scrapes === 0, "direct mode should never scrape the metrics endpoint")
     console.log(`PASS ${name} (mock requests: ${server.requests.length})`)
   } catch (err) {
@@ -328,9 +338,23 @@ async function testPlugin() {
     },
   })
   await runScenario({
+    name: "plugin (lead cancels queued work)",
+    prompt: "/swarm --thinking high --max-tokens 4096 " + PROMPT + " Cancel checkpoint.",
+    pluginOptions: { checkInSeconds: 1 },
+    withPlugin: true,
+    model: "mock/lead",
+    expectInStdout: ["Cancelled by orchestrator", "FINISHED"],
+    expectRequests: [(r) => r.decision.name === "team_cancel"],
+    async verify({ project }, requests) {
+      check(!requests.some((r) => r.model === "worker"), "queued worker leaked")
+      check((await git(project, "status", "--porcelain")) === "", "cancelled edit applied")
+    },
+  })
+  await runScenario({
     name: "plugin (local_team)",
     withPlugin: true,
-    prompt: PROMPT,
+    pluginOptions: { checkInSeconds: 3, generation: { scout: { maxTokens: 1234 } } },
+    prompt: "/team --thinking high --max-tokens 4096 " + PROMPT,
     model: "mock/lead",
     expectInStdout: ["FINISHED", "Applied reviewed, tested edits"],
     expectRequests: [
@@ -367,6 +391,15 @@ async function testPlugin() {
       )
       const lead = requests.find((r) => tools(r).includes("local_team"))
       check(
+        requests.some((r) => r.decision.name === "team_wait"),
+        "no lead supervision",
+      )
+      const cap = (r) => r.body.max_completion_tokens ?? r.body.max_tokens
+      check(
+        cap(lead) === 4096 && lead.body.reasoning_effort === "high",
+        `lead options ${cap(lead)} ${lead.body.reasoning_effort}`,
+      )
+      check(
         lead && !tools(lead).some((t) => ["shell", "edit", "execute", "subagent"].includes(t)),
         "lead tools",
       )
@@ -375,6 +408,10 @@ async function testPlugin() {
           r.body.messages.some((m) => JSON.stringify(m.content).includes("ROLE:" + role)),
         )
         check(job?.model === "worker", `missing ${role} on worker model`)
+        check(
+          cap(job) === (role === "SCOUT" ? 1234 : 4096) && job.body.reasoning_effort === "high",
+          `${role} options ${cap(job)} ${job.body.reasoning_effort}`,
+        )
         check(
           !tools(job).some((t) => ["shell", "execute", "subagent", "local_team"].includes(t)),
           `${role} tools`,
@@ -408,7 +445,7 @@ async function testFailover(scenario) {
     const result = await runOpencode({
       ...fixture,
       fixedTitle: true,
-      prompt: PROMPT,
+      prompt: "/team --thinking low --max-tokens 2048 " + PROMPT,
       model: scenario === "offline lead" ? undefined : "mock/lead",
     })
     check(
@@ -418,6 +455,11 @@ async function testFailover(scenario) {
       `${scenario}: ${result.stdout.slice(-2000)} ${result.stderr.slice(-500)}`,
     )
     const all = [...lead.requests, ...worker.requests]
+    for (const r of all)
+      check(
+        (r.body.max_tokens ?? r.body.max_completion_tokens) === 2048 && r.body.reasoning_effort === "low",
+        `AI SDK options: ${r.model} ${r.body.max_tokens} ${r.body.max_completion_tokens} ${r.body.reasoning_effort}`,
+      )
     check(all.filter((r) => r.decision.name === "edit").length === 1, "duplicate or missing edit")
     check(all.filter((r) => r.decision.content === "PASS").length === 2, "missing review")
     check(all.filter((r) => r.decision.name === "local_team").length === 1, "duplicate or missing plan")
