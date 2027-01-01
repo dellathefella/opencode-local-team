@@ -9,6 +9,8 @@ const sample = (at: number, tokens: number, running = 4) => ({
   tokens,
   running,
   decoding: running,
+  prefilling: 0,
+  prefillRemaining: 0,
   waiting: 0,
   kv: 0,
 })
@@ -44,7 +46,7 @@ vllm:num_requests_running 2
 vllm:kv_cache_usage_perc 0.31`,
     10,
   )
-  assert.deepEqual(limen, { at: 10, running: 2, waiting: 1, decoding: 2, kv: 0.31, tokens: 123 })
+  assert.deepEqual(limen, { ...sample(10, 123, 2), waiting: 1, kv: 0.31, prefillTotal: undefined })
   const mlx = parseMetrics(
     `vllm:num_requests_running 3
 vllm:num_requests_waiting 0
@@ -55,11 +57,79 @@ vllm:generation_tokens_total 100`,
     10,
   )
   assert.equal(mlx.decoding, 2)
+  assert.equal(mlx.prefilling, 1)
   assert.equal(mlx.tokens, 142)
   assert.throws(() => parseMetrics("vllm:num_requests_running 0", 10))
   assert.throws(() =>
     parseMetrics("limen_active_requests 1\nlimen_waiting_requests 0\nlimen_completion_tokens_total NaN", 10),
   )
+})
+
+test("Limen mixed prefill freezes admissions and ignores the stall without reducing the limit", () => {
+  const mixed = parseMetrics(
+    `limen_active_requests 4
+limen_waiting_requests 0
+limen_requests_prefilling 1
+mlx_serve:requests_prefilling 1
+limen_requests_decoding 3
+limen_prefill_tokens_remaining 32768
+limen_prefill_tokens_total 12345
+limen_completion_tokens_total 100`,
+    1000,
+  )
+  assert.equal(mixed.prefilling, 1)
+  assert.equal(mixed.decoding, 3)
+  assert.equal(mixed.prefillTotal, 12345)
+  let p = observe(pool, { ...sample(0, 100), prefillTotal: 10000 })
+  p = observe(pool, mixed, p)
+  assert.match(blocked(pool, p, 0)!, /32768 tokens remaining/)
+  assert.equal(p.tps, undefined)
+  assert.equal(p.paused, false)
+  assert.equal(p.limit, pool.startWorkers)
+  p = observe(pool, { ...sample(2000, 101), prefillTotal: 45113 }, p)
+  assert.equal(p.tps, undefined)
+  assert.match(blocked(pool, p, 0)!, /after prefill/)
+  p = observe(pool, { ...sample(3000, 201), prefillTotal: 45113 }, p)
+  assert.equal(p.tps, 25)
+  assert.equal(blocked(pool, p, 0), undefined)
+  assert.equal(p.burst, 1)
+})
+
+test("uncached prefill between samples cannot trigger throttling or clear a real slowdown", () => {
+  const tick = (at: number, tokens: number, prefillTotal: number) => ({ ...sample(at, tokens), prefillTotal })
+  let p = observe(pool, tick(0, 0, 500))
+  p = observe(pool, tick(1000, 1, 2500), p)
+  assert.ok(p.prefillWindow)
+  assert.equal(p.paused, false)
+  p = observe(pool, tick(2000, 2, 2500), p)
+  assert.equal(p.paused, true)
+  p = observe(pool, tick(3000, 102, 2500), p)
+  assert.equal(p.healthy, 1)
+  p = observe(pool, tick(4000, 202, 4000), p)
+  assert.equal(p.healthy, 0)
+  assert.equal(p.paused, true)
+  p = observe(pool, tick(5000, 302, 4000), p)
+  assert.ok(blocked(pool, p, 0))
+  p = observe(pool, tick(6000, 402, 4000), p)
+  assert.equal(blocked(pool, p, 0), undefined)
+})
+
+test("MLX outstanding prefill blocks idle admission; an engine restart discards stale counts", () => {
+  const mlx = parseMetrics(
+    `vllm:num_requests_running 0
+vllm:num_requests_waiting 0
+mlx_serve:prefill_tokens_live 800
+mlx_serve:prefill_tokens_expected 1800
+mlx_serve:prefill_tokens_total 33000
+mlx_serve:generation_tokens_decoded_total 420`,
+    1000,
+  )
+  const busy = observe(pool, mlx)
+  assert.equal(mlx.prefillRemaining, 1000)
+  assert.match(blocked(pool, busy, 0)!, /prompt prefill/)
+  const reset = observe(pool, { ...sample(2000, 0, 0), prefillTotal: 0 }, busy)
+  assert.equal(blocked(pool, reset, 0), undefined)
+  assert.equal(reset.tps, undefined)
 })
 
 test("healthy aggregate can hide slow streams; require two consecutive healthy windows to resume", () => {

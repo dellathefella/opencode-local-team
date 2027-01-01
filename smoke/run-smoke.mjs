@@ -346,8 +346,8 @@ async function testPlugin() {
       )
       const tools = (r) => r.body.tools?.map((t) => t.function.name) ?? []
       check(
-        requests.find((r) => r.model === "worker")?.scrapes >= 4,
-        "worker started before two healthy windows",
+        requests.find((r) => r.model === "worker")?.scrapes >= 6,
+        "worker started before two healthy decode windows after prefill",
       )
       const lead = requests.find((r) => tools(r).includes("local_team"))
       check(

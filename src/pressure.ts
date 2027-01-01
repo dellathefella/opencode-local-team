@@ -54,6 +54,9 @@ export type Sample = {
   running: number
   waiting: number
   decoding: number
+  prefilling: number
+  prefillRemaining: number
+  prefillTotal?: number
   kv: number
 }
 
@@ -75,19 +78,38 @@ export function parseMetrics(text: string, at: number): Sample {
     values.get("mlx_serve:generation_tokens_live") ??
     values.get("limen_completion_tokens_total") ??
     values.get("vllm:generation_tokens_total")
-  const prefill = values.get("mlx_serve:requests_prefilling") ?? 0
+  // Limen publishes both its own gauges and an MLX-Serve compatibility alias.
+  const prefilling =
+    values.get("limen_requests_prefilling") ?? values.get("mlx_serve:requests_prefilling") ?? 0
+  const decoding = values.get("limen_requests_decoding") ?? Math.max(0, (running ?? 0) - prefilling)
+  const expected = values.get("mlx_serve:prefill_tokens_expected") ?? 0
+  const forwarded = values.get("mlx_serve:prefill_tokens_live") ?? 0
+  const prefillRemaining = values.get("limen_prefill_tokens_remaining") ?? Math.max(0, expected - forwarded)
+  const prefillTotal =
+    values.get("limen_prefill_tokens_total") ?? values.get("mlx_serve:prefill_tokens_total")
   const kv = values.get("vllm:kv_cache_usage_perc") ?? values.get("vllm:gpu_cache_usage_perc") ?? 0
   if (
     running === undefined ||
     waiting === undefined ||
     tokens === undefined ||
-    ![running, waiting, tokens, prefill].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+    ![
+      running,
+      waiting,
+      tokens,
+      prefilling,
+      decoding,
+      expected,
+      forwarded,
+      prefillRemaining,
+      prefillTotal ?? 0,
+    ].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+    decoding > running ||
     !Number.isFinite(kv) ||
     kv < 0 ||
     kv > 1
   )
     throw new Error("Incomplete inference metrics")
-  return { running, waiting, tokens, at, decoding: Math.max(0, running - prefill), kv }
+  return { running, waiting, tokens, at, decoding, prefilling, prefillRemaining, prefillTotal, kv }
 }
 
 export const interval = 1500
@@ -95,24 +117,37 @@ export type Pressure = {
   sample: Sample
   tps?: number
   paused: boolean
+  prefillWindow: boolean
   healthy: number
   limit: number
   starts: number
   burst: number
 }
 
+function inPrefill(sample: Sample) {
+  return sample.prefilling > 0 || sample.prefillRemaining > 0
+}
+
 export function observe(pool: Pool, sample: Sample, previous?: Pressure): Pressure {
   const last = previous?.sample
   const gap = last ? sample.at - last.at : 0
   const continuous = last && gap > 0 && gap <= 4 * interval && sample.tokens >= last.tokens
+  // A short prefill can begin and finish entirely between scrapes. Neither a
+  // mixed interval nor the interval containing the last chunk measures pure decode.
+  const prefillWindow =
+    inPrefill(sample) || Boolean(continuous && (inPrefill(last) || last.prefillTotal !== sample.prefillTotal))
   const state: Pressure = {
     sample,
+    prefillWindow,
     starts: 0,
-    burst: pool.startWorkers,
+    burst: continuous && previous?.prefillWindow ? 1 : pool.startWorkers,
     paused: previous?.paused ?? false,
     healthy: 0,
     limit: continuous ? Math.min(previous!.limit, pool.maxWorkers) : pool.startWorkers,
   }
+  // Freeze the existing slowdown latch and limit. A clean sample becomes the
+  // baseline for the next interval, without counting as a recovery observation.
+  if (prefillWindow) return state
   if (!sample.running) {
     // No decode speed exists on an empty server. After a drain, try just one real assignment.
     state.limit = state.paused ? 1 : Math.min(state.limit, pool.startWorkers)
@@ -135,7 +170,7 @@ export function observe(pool: Pool, sample: Sample, previous?: Pressure): Pressu
         state.limit = Math.min(pool.maxWorkers, sample.running + 1)
       }
     } else {
-      state.burst = Math.min(pool.startWorkers, 2)
+      state.burst = Math.min(state.burst, 2)
       state.limit = Math.min(pool.maxWorkers, state.limit + 2, sample.running + 2)
     }
   }
@@ -144,6 +179,11 @@ export function observe(pool: Pool, sample: Sample, previous?: Pressure): Pressu
 
 export function blocked(pool: Pool, pressure: Pressure, held: number): string | undefined {
   const { sample, paused, tps, starts, limit } = pressure
+  if (inPrefill(sample))
+    return sample.prefillRemaining
+      ? `prompt prefill (${sample.prefillRemaining} tokens remaining)`
+      : "prompt prefill"
+  if (pressure.prefillWindow) return "waiting for a clean interval after prefill"
   if (sample.waiting) return "server backlog"
   if (sample.kv >= pool.kvLimit) return "KV cache pressure"
   if (Math.max(held, sample.running + starts) >= pool.slots - pool.reserve || held >= pool.maxWorkers)

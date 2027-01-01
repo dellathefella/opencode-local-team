@@ -164,11 +164,18 @@ export function createMockServer() {
     const url = new URL(req.url ?? "/", "http://127.0.0.1")
     if (req.method === "GET" && url.pathname === "/metrics") {
       const n = ++server.scrapes
-      // Simulate a slow pair of unrelated requests, then two healthy windows.
+      // A slow pair of requests, a mixed prefill, then two pure decode windows.
       const tokens = n === 1 ? 0 : 10 + (n - 2) * 150
+      const filling = n === 3 ? 1 : 0
       res.writeHead(200, { "content-type": "text/plain" })
       return res.end(
-        `limen_active_requests 2\nlimen_waiting_requests 0\nlimen_completion_tokens_total ${tokens}\n`,
+        `limen_active_requests 2
+limen_waiting_requests 0
+limen_requests_prefilling ${filling}
+limen_requests_decoding ${2 - filling}
+limen_prefill_tokens_remaining ${4096 * filling}
+limen_prefill_tokens_total ${n < 3 ? 0 : n === 3 ? 4096 : 8192}
+limen_completion_tokens_total ${tokens}\n`,
       )
     }
     if (req.method === "GET" && url.pathname === "/v1/models") {
