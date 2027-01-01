@@ -1,4 +1,4 @@
-import { Plugin } from "@opencode/plugin"
+import type { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { realpath } from "node:fs/promises"
@@ -108,7 +108,7 @@ async function worker(ctx: Plugin.Context, parentID: string, config: Settings, j
   }
 }
 
-export default Plugin.define({
+export default {
   id: "opencode-local-team",
   async setup(ctx) {
     const config = options(ctx.options)
@@ -309,4 +309,4 @@ export default Plugin.define({
     })
     return () => lifecycle.abort()
   },
-})
+} satisfies Plugin.Plugin

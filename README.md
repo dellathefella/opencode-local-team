@@ -43,7 +43,7 @@ OpenCode watches the configuration. Use `/reload` if needed. Select the lead mod
 /team Review the parser and test suite. Report the three most important missing cases.
 ```
 
-Remove the plugin entry to uninstall. To update, pull the source, run `npm ci` and rebuild.
+The built plugin uses only Node built-ins at runtime. For a standalone installation, copy `package.json` and `dist/` into a separate directory and point `package` there. Remove the plugin entry to uninstall. To update, pull the source, run `npm ci`, rebuild, and refresh any standalone copy.
 
 ## Routing
 
