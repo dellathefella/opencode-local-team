@@ -1,3 +1,5 @@
+import { parsePools } from "./pressure.js"
+
 export type Mode = "solo" | "team" | "swarm"
 export type Task = { goal: string; files: string[] }
 export type Model = { providerID: string; id: string; variant?: string }
@@ -29,6 +31,7 @@ export function options(input: Record<string, unknown>) {
     throw new Error('check must be an argv array, e.g. ["node", "--test"]')
   const team = number("teamSize", 4, 1, 6)
   return {
+    pools: parsePools(input.pools),
     lead: model(input.lead),
     worker: model(input.worker),
     reader: model(input.reader ?? input.worker),

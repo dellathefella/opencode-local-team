@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { classify, options, pass, readOnly, validatePlan, workerRules } from "../src/policy.js"
 import { newStats, runTeam, type Run } from "../src/workflow.js"
+import { QueueTimeout } from "../src/queue.js"
 
 const settings = options({ lead: "local/org/name#large", worker: "quick/worker" })
 test("routing and boundaries", () => {
@@ -166,6 +167,19 @@ test("test-generated edits invalidate the reviewed patch", async (t) => {
     await writeFile(join(directory, "a"), "different\n")
   }
   await assert.rejects(runTeam(run, newStats()), /Tests changed/)
+  assert.equal(git("status", "--porcelain"), "")
+})
+
+test("a queue timeout never shifts work to the rescue model", async (t) => {
+  const { run, git } = await fixture(t)
+  const original = run.worker
+  run.worker = async (job) => {
+    if (job.role === "coder") throw new QueueTimeout("Worker queue timed out")
+    return original(job)
+  }
+  const stats = newStats()
+  await assert.rejects(runTeam(run, stats), QueueTimeout)
+  assert.equal(stats.retries + stats.escalations, 0)
   assert.equal(git("status", "--porcelain"), "")
 })
 

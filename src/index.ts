@@ -13,6 +13,7 @@ import {
   type Settings,
 } from "./policy.js"
 import { newStats, runTeam, type Assignment } from "./workflow.js"
+import { withSlot } from "./queue.js"
 
 const tool = "local_team"
 const presets: Record<string, string[]> = {
@@ -63,9 +64,13 @@ const input = {
   },
 }
 
+function workerModel(config: Settings, role: Assignment["role"]) {
+  return role === "rescue" ? config.lead : role === "coder" ? config.worker : config.reader
+}
+
 async function worker(ctx: Plugin.Context, parentID: string, config: Settings, job: Assignment) {
   const { role, directory, files, prompt } = job
-  const model = role === "rescue" ? config.lead : role === "coder" ? config.worker : config.reader
+  const model = workerModel(config, role)
   const signal = AbortSignal.any([job.signal, AbortSignal.timeout(config.timeout)])
   signal.throwIfAborted()
   // In 2.6.7 child sessions inherit the parent's directory, even with an explicit location.
@@ -284,7 +289,20 @@ export default {
                 if (argv) await permission("shell", [argv.join(" ")], !config.check)
               }
             },
-            worker: (job: Assignment) => worker(ctx, sessionID, config, job),
+            worker: (job: Assignment) => {
+              const pool = config.pools.get(workerModel(config, job.role).providerID)
+              const execute = () => worker(ctx, sessionID, config, job)
+              if (!pool) return execute()
+              return withSlot(
+                {
+                  pool,
+                  signal: job.signal,
+                  stats,
+                  status: (reason) => context.progress({ status: `${job.role}: ${reason}` }),
+                },
+                execute,
+              )
+            },
             check:
               argv &&
               (async (cwd: string, signal: AbortSignal) => {

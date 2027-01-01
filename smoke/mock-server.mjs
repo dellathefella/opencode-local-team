@@ -162,6 +162,15 @@ function sendSse(res, body, decision, id) {
 export function createMockServer() {
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    if (req.method === "GET" && url.pathname === "/metrics") {
+      const n = ++server.scrapes
+      // Simulate a slow pair of unrelated requests, then two healthy windows.
+      const tokens = n === 1 ? 0 : 10 + (n - 2) * 150
+      res.writeHead(200, { "content-type": "text/plain" })
+      return res.end(
+        `limen_active_requests 2\nlimen_waiting_requests 0\nlimen_completion_tokens_total ${tokens}\n`,
+      )
+    }
     if (req.method === "GET" && url.pathname === "/v1/models") {
       return sendJson(res, 200, {
         object: "list",
@@ -184,13 +193,20 @@ export function createMockServer() {
         return sendJson(res, 400, { error: { message: "mock: invalid JSON" } })
       }
       const decision = decide(body)
-      server.requests.push({ model: body.model, stream: Boolean(body.stream), decision, body })
+      server.requests.push({
+        model: body.model,
+        stream: Boolean(body.stream),
+        decision,
+        body,
+        scrapes: server.scrapes,
+      })
       const id = `chatcmpl-mock-${server.requests.length}`
       if (body.stream) sendSse(res, body, decision, id)
       else sendJson(res, 200, completionBody(body, decision, id))
     })
   })
   server.requests = []
+  server.scrapes = 0
   server.listen(0, "127.0.0.1")
   return server
 }

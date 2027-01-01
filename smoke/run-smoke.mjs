@@ -98,7 +98,17 @@ async function makeFixture({ withPlugin, baseUrl }) {
     },
   }
   if (withPlugin) {
-    config.plugins = [{ package: REPO_ROOT, options: PLUGIN_OPTIONS }]
+    const pools = {
+      mock: {
+        url: new URL("/metrics", baseUrl).href,
+        slots: 8,
+        reserve: 1,
+        minTps: 15,
+        resumeTps: 20,
+        queueSeconds: 15,
+      },
+    }
+    config.plugins = [{ package: REPO_ROOT, options: { ...PLUGIN_OPTIONS, pools } }]
   }
   await mkdir(path.join(xdg.config, "opencode"), { recursive: true })
   await writeFile(path.join(xdg.config, "opencode", "opencode.json"), JSON.stringify(config, null, 2))
@@ -224,6 +234,8 @@ async function runScenario({ name, withPlugin, prompt, model, expectInStdout, ex
       )
     }
     await verify?.(fixture, server.requests)
+    if (!server.requests.some((r) => r.model === "worker"))
+      check(server.scrapes === 0, "direct mode should never scrape the metrics endpoint")
     console.log(`PASS ${name} (mock requests: ${server.requests.length})`)
   } catch (err) {
     console.error(
@@ -333,6 +345,10 @@ async function testPlugin() {
         "temporary worktree left behind",
       )
       const tools = (r) => r.body.tools?.map((t) => t.function.name) ?? []
+      check(
+        requests.find((r) => r.model === "worker")?.scrapes >= 4,
+        "worker started before two healthy windows",
+      )
       const lead = requests.find((r) => tools(r).includes("local_team"))
       check(
         lead && !tools(lead).some((t) => ["shell", "edit", "execute", "subagent"].includes(t)),

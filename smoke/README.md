@@ -1,6 +1,6 @@
 # Smoke fixtures (no real inference)
 
-Node >= 22, stdlib only. Loopback-only scripted OpenAI-compatible mock plus
+Node >= 22.13, stdlib only. Loopback-only scripted OpenAI-compatible mock plus
 an isolated `opencode run --standalone --format json` harness.
 
 ## Run
@@ -33,7 +33,9 @@ Plugin options in the global config:
 ```json
 { "package": "<repo root, absolute>", "options": {
   "lead": "mock/lead", "worker": "mock/worker", "auto": true,
-  "check": ["node", "check.js"] } }
+  "check": ["node", "check.js"],
+  "pools": { "mock": { "url": "http://127.0.0.1:<port>/metrics", "slots": 8,
+    "reserve": 1, "minTps": 15, "resumeTps": 20, "queueSeconds": 15 } } } }
 ```
 
 | Situation | Mock reply |
@@ -50,6 +52,10 @@ Both `stream: true` (SSE, `data: [DONE]`) and non-streaming responses are
 handled.
 
 ## Assertions
+
+The mock metrics endpoint simulates two slow requests and then a recovery.
+The first team worker must wait for two healthy windows. Direct chat and
+`/solo` must leave the metrics endpoint untouched.
 
 The plugin scenarios verify ordinary chat and a literal `/solo` override, the
 lead and worker tool lists, both independent review roles, the final unstaged

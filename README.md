@@ -6,7 +6,7 @@ Tested with OpenCode **2.6.7** on Linux, including a DeepSeek Lossless lead and 
 
 ## Install from source
 
-Use Node.js 22+, npm, Git, and OpenCode 2.6.7. Configure two tool-capable models in OpenCode and verify that each works independently.
+Use Node.js 22.13+, npm, Git, and OpenCode 2.6.7. Configure two tool-capable models in OpenCode and verify that each works independently.
 
 ```sh
 git clone https://github.com/dellathefella/opencode-local-team.git
@@ -60,6 +60,44 @@ Automatic routing uses conservative English matching. For example, “Implement 
 
 The lead can inspect files and ask questions. In team mode, `local_team` is its only implementation tool. OpenCode still controls model turns: a lead can answer with text or ask for clarification without submitting a plan. A run starts when the lead calls the tool with a valid plan. Routing is a convenience, not an authorization boundary.
 
+## Adaptive worker queue
+
+To share capacity across sessions, add `pools` to plugin options. Each key is the provider ID before the first `/` in a model ID. Use the same metrics URL and limits for models on the same server. Providers without a pool retain the per-run limits. Example options for two local servers:
+
+```json
+{
+  "lead": "main/reasoner",
+  "worker": "fast/coder",
+  "reader": "fast/reviewer",
+  "pools": {
+    "main": {
+      "url": "http://127.0.0.1:8000/metrics",
+      "slots": 4, "reserve": 1, "maxWorkers": 1,
+      "minTps": 32, "resumeTps": 40
+    },
+    "fast": {
+      "url": "http://127.0.0.1:8001/metrics",
+      "slots": 64, "reserve": 4, "startWorkers": 3,
+      "minTps": 15, "resumeTps": 20,
+      "kvLimit": 0.95, "queueSeconds": 300
+    }
+  }
+}
+```
+
+Set `slots` to the server's actual concurrency limit. `reserve` leaves headroom for other clients (default 0). `maxWorkers` caps simultaneous plugin sessions on that endpoint (default `slots - reserve`). Interactive leads and `/solo` bypass this queue. The lead pool applies to rescue workers. These limits cannot control other applications.
+
+The plugin samples Prometheus metrics about every 1.5 seconds while workers are active or queued. It estimates **decode tokens per second per active request** from the change in generated tokens divided by elapsed seconds and the average decoding request count at the two samples. This is an average across the server, not an individual stream measurement. Choose `minTps` based on the slowest acceptable stream speed.
+
+- On an idle server, start up to `startWorkers` (default 3, capped by `maxWorkers`). On a busy server wait for a speed measurement. Healthy windows increase the concurrency limit by up to two at a time.
+- Below `minTps`, pause new jobs and let current ones finish. Resume after **two consecutive** windows at or above `resumeTps` (default `1.25 × minTps`). If the server drains completely, two idle samples allow one queued job to restart measurement. No synthetic inference is sent.
+- A server backlog, occupied or reserved slots, or KV cache usage at `kvLimit` (default 0.95, when reported) also holds the queue. Missing or malformed metrics block admission. After `queueSeconds` (default 300) the assignment fails without retry or escalation. Worker execution timeouts begin after admission.
+- Queue status appears in tool progress. `/team-stats` includes `queued` and `queueMs` (sum of wait times across assignments, which may exceed wall time).
+
+Use a trusted, unauthenticated HTTP(S) endpoint exposing live counters. Supported formats include Limen, MLX-Serve and vLLM-style `vllm:num_requests_running`, `vllm:num_requests_waiting` and `vllm:generation_tokens_total`. MLX-Serve prefill requests are excluded when reported. Servers that publish token counts only at completion can appear stalled. Counter resets and stale samples require fresh measurements.
+
+Separate CLI processes that share `$XDG_STATE_HOME` (default `~/.local/state`) coordinate through `opencode-local-team/capacity.sqlite`. The local queue stores endpoint hashes, counters and temporary tickets. Oldest waiting tickets start first. Crashed sessions' leases expire after 30 seconds. Different hosts see server load through metrics but have separate queues.
+
 ## What happens during a run
 
 1. Validate exclusive, repository-relative file lists. An empty list requests research only. Check the lead's `subagent`, `edit`, and `shell` permissions as applicable.
@@ -87,8 +125,9 @@ Without a fixed `check`, the lead must select an approval-gated preset for edits
 | `timeoutSeconds` | `600` | 10–3600 seconds per worker or check |
 | `reportChars` | `1600` | 250–6000 characters per worker report |
 | `check` | unset | Fixed verification command as an argument array |
+| `pools` | unset | Provider IDs mapped to adaptive queue settings |
 
-Worker step limits: scout 12, coder 35, reviewer 15, tester 20, lead-model rescue 40. The primary agent retains its own step limit. Limits apply per run, with one active team per checkout in a plugin runtime. Separate servers do not share locks. Avoid editing the original checkout during a run.
+Worker step limits: scout 12, coder 35, reviewer 15, tester 20, lead-model rescue 40. The primary agent retains its own step limit. Assignment limits apply per run, with one active team per checkout in a plugin runtime. The capacity queue coordinates inference; checkout locks remain local to each runtime. Avoid editing the original checkout during a run.
 
 Use small text changes: at most 12 files per assignment and 48,000 bytes per combined diff. Binary files, symlink targets, renames, special paths, and dirty checkouts are unsupported for team edits. Use `/solo` for these cases. Plugin storage retains a completion marker per attempted run and the latest session counters (outcome, time, tasks, calls, retries, escalations, reviews, checks). OpenCode has its own session history.
 

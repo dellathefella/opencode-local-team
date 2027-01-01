@@ -3,6 +3,7 @@ import { realpath } from "node:fs/promises"
 import { promisify } from "node:util"
 import { applyReviewed, assertNoSymlinkComponents, createWorkspace } from "./workspace.js"
 import { pass, type Role, type Settings, type Task } from "./policy.js"
+import { QueueTimeout, type QueueStats } from "./queue.js"
 
 export type Assignment = {
   role: Role
@@ -22,7 +23,7 @@ export type Run = {
   authorize(files: string[]): Promise<void>
   progress(status: string): Promise<void>
 }
-export type Stats = {
+export type Stats = QueueStats & {
   calls: number
   retries: number
   escalations: number
@@ -32,6 +33,8 @@ export type Stats = {
   outcome: "blocked" | "applied" | "read-only" | "cancelled"
 }
 export const newStats = (): Stats => ({
+  queued: 0,
+  queueMs: 0,
   calls: 0,
   retries: 0,
   escalations: 0,
@@ -47,6 +50,9 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 // Drain sibling jobs before disposing a worktree, including on cancellation.
 async function together<T>(jobs: Promise<T>[]) {
   const settled = await Promise.allSettled(jobs)
+  for (const result of settled) {
+    if (result.status === "rejected" && result.reason instanceof QueueTimeout) throw result.reason
+  }
   return settled.map((result) => {
     if (result.status === "rejected") throw result.reason
     return result.value
@@ -177,7 +183,7 @@ export async function runTeam(run: Run, stats: Stats) {
         summary = results.map((x) => x.report).join("\n")
       } catch (error) {
         signal.throwIfAborted()
-        if (attempt === 2) throw error
+        if (attempt === 2 || error instanceof QueueTimeout) throw error
         feedback = `Previous attempt failed. Start fresh and correct this issue:\n${message(error)}`
         continue
       } finally {
