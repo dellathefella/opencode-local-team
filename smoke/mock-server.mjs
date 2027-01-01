@@ -52,7 +52,8 @@ export function decide(body) {
   if (role === "SCOUT") return { kind: "text", content: "Use hello.txt" }
   if (role === "REVIEWER" || role === "TESTER") return { kind: "text", content: "PASS" }
   if (role === "CODER") {
-    if (hasToolResult(messages)) return { kind: "text", content: "DONE" }
+    if (hasToolResult(messages) || text.includes("A previous session was interrupted."))
+      return { kind: "text", content: "DONE" }
     return {
       kind: "tool",
       name: "edit",
@@ -162,8 +163,16 @@ function sendSse(res, body, decision, id) {
 export function createMockServer() {
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    if (url.pathname === "/health") {
+      server.healthChecks++
+      return server.healthy()
+        ? sendJson(res, 200, { status: "ok" })
+        : sendJson(res, 503, { status: "offline" })
+    }
     if (req.method === "GET" && url.pathname === "/metrics") {
       const n = ++server.scrapes
+      if (server.idle)
+        return res.end("limen_active_requests 0\nlimen_waiting_requests 0\nlimen_completion_tokens_total 0\n")
       // A slow pair of requests, a mixed prefill, then two pure decode windows.
       const tokens = n === 1 ? 0 : 10 + (n - 2) * 150
       const filling = n === 3 ? 1 : 0
@@ -200,6 +209,10 @@ limen_completion_tokens_total ${tokens}\n`,
         return sendJson(res, 400, { error: { message: "mock: invalid JSON" } })
       }
       const decision = decide(body)
+      if (server.reject?.(body, decision)) {
+        server.rejected++
+        return sendJson(res, 503, { error: { message: "unavailable" } })
+      }
       server.requests.push({
         model: body.model,
         stream: Boolean(body.stream),
@@ -214,6 +227,9 @@ limen_completion_tokens_total ${tokens}\n`,
   })
   server.requests = []
   server.scrapes = 0
+  server.healthChecks = 0
+  server.healthy = () => true
+  server.rejected = 0
   server.listen(0, "127.0.0.1")
   return server
 }

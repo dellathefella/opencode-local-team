@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises"
 import { promisify } from "node:util"
 import { applyReviewed, assertNoSymlinkComponents, createWorkspace } from "./workspace.js"
 import { pass, type Role, type Settings, type Task } from "./policy.js"
-import { QueueTimeout, type QueueStats } from "./queue.js"
+import { CapacityError, type QueueStats } from "./queue.js"
 
 export type Assignment = {
   role: Role
@@ -24,6 +24,7 @@ export type Run = {
   progress(status: string): Promise<void>
 }
 export type Stats = QueueStats & {
+  failovers: number
   calls: number
   retries: number
   escalations: number
@@ -33,6 +34,7 @@ export type Stats = QueueStats & {
   outcome: "blocked" | "applied" | "read-only" | "cancelled"
 }
 export const newStats = (): Stats => ({
+  failovers: 0,
   queued: 0,
   queueMs: 0,
   calls: 0,
@@ -51,7 +53,7 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 async function together<T>(jobs: Promise<T>[]) {
   const settled = await Promise.allSettled(jobs)
   for (const result of settled) {
-    if (result.status === "rejected" && result.reason instanceof QueueTimeout) throw result.reason
+    if (result.status === "rejected" && result.reason instanceof CapacityError) throw result.reason
   }
   return settled.map((result) => {
     if (result.status === "rejected") throw result.reason
@@ -183,7 +185,7 @@ export async function runTeam(run: Run, stats: Stats) {
         summary = results.map((x) => x.report).join("\n")
       } catch (error) {
         signal.throwIfAborted()
-        if (attempt === 2 || error instanceof QueueTimeout) throw error
+        if (attempt === 2 || error instanceof CapacityError) throw error
         feedback = `Previous attempt failed. Start fresh and correct this issue:\n${message(error)}`
         continue
       } finally {

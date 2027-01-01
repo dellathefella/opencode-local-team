@@ -62,3 +62,9 @@ The plugin scenarios verify ordinary chat and a literal `/solo` override, the
 lead and worker tool lists, both independent review roles, the final unstaged
 edit in the original checkout and removal of temporary worktrees. The CLI
 needs a compiled `dist/index.js`; `npm run smoke` builds it first.
+
+The failover scenarios use two loopback servers and the OpenAI-compatible AI SDK
+provider. They simulate loss of either endpoint, lead failures before planning and after review, an
+interrupted writer after its edit, and both endpoints going offline before one
+recovers. Each run must apply a verified patch with one plan, one edit and two
+passing reviews.

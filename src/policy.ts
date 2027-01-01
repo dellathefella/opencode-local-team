@@ -30,7 +30,8 @@ export function options(input: Record<string, unknown>) {
   )
     throw new Error('check must be an argv array, e.g. ["node", "--test"]')
   const team = number("teamSize", 4, 1, 6)
-  return {
+  const settings = {
+    failover: input.failover === true,
     pools: parsePools(input.pools),
     lead: model(input.lead),
     worker: model(input.worker),
@@ -42,6 +43,23 @@ export function options(input: Record<string, unknown>) {
     report: number("reportChars", 1600, 250, 6000),
     check: check as string[] | undefined,
   }
+  if (input.failover !== undefined && typeof input.failover !== "boolean")
+    throw new Error("failover must be a boolean")
+  if (settings.failover) {
+    const lead = settings.pools.get(settings.lead.providerID)
+    const worker = settings.pools.get(settings.worker.providerID)
+    if (
+      !lead ||
+      !worker ||
+      new URL(lead.url).origin === new URL(worker.url).origin ||
+      settings.reader.providerID !== settings.worker.providerID ||
+      lead.maxWorkers !== 1
+    )
+      throw new Error(
+        "Failover requires separate lead and worker pools, lead maxWorkers: 1 and a reader on the worker provider",
+      )
+  }
+  return settings
 }
 export type Settings = ReturnType<typeof options>
 

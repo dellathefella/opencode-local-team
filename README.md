@@ -58,6 +58,8 @@ The mode applies to one request. The registered task commands select the configu
 
 Automatic routing uses conservative English matching. For example, “Implement a feature across the parser and CLI” selects team mode, “Review the entire codebase” selects swarm, and “Fix this typo” stays direct. Plan, other models, and child sessions keep their normal workflow. Set `auto` to `false` to use only explicit commands.
 
+To request the team explicitly, start the message with `/team` or `/swarm`. Asking for a model by name does not force team mode. Calls through OpenCode's built-in `subagent` tool run outside this plugin's queue and verification workflow.
+
 The lead can inspect files and ask questions. In team mode, `local_team` is its only implementation tool. OpenCode still controls model turns: a lead can answer with text or ask for clarification without submitting a plan. A run starts when the lead calls the tool with a valid plan. Routing is a convenience, not an authorization boundary.
 
 ## Adaptive worker queue
@@ -101,6 +103,21 @@ Prefill detection is automatic. Limen supplies `limen_requests_prefilling`, `lim
 
 Separate CLI processes that share `$XDG_STATE_HOME` (default `~/.local/state`) coordinate through `opencode-local-team/capacity.sqlite`. The local queue stores endpoint hashes, counters and temporary tickets. Oldest waiting tickets start first. Crashed sessions' leases expire after 30 seconds. Different hosts see server load through metrics but have separate queues.
 
+## Local failover
+
+Add `"failover": true` alongside `pools` in the example above to let either local provider handle the other's work. Enable this only if **both providers are trusted with the full conversation, repository content and tool results**, including `/solo` requests. Configure distinct metrics origins, `maxWorkers: 1` on the lead pool, and a reader on the worker provider. Both servers must return HTTP success and JSON `{"status":"ok"}` from `/health` on their metrics origin. Health checks use a two-second timeout and send no credentials.
+
+| Availability | Behavior |
+| --- | --- |
+| Both online | Use the selected lead and normal worker routing. |
+| Worker offline | The lead model handles assignments one at a time. Separate review sessions, test commands and permission checks still apply. |
+| Lead offline | The worker model takes over the same top-level Build or DeepSeek chat. `/solo` stays direct. The plugin checks for lead recovery on the next prompt. |
+| Both offline | Hold pending assignments and live worktrees while checking for recovery. Stop the run to cancel and clean up. |
+
+Assignments acquire capacity on the server that will actually run them. Prefill, low throughput, server backlog and missing metrics alone never trigger failover. A connection error, provider timeout or HTTP 502/503/504 puts the affected provider on a five-second cooldown. OpenCode handles lead retries within its own attempt limit. An interrupted worker starts a fresh session with the same role, permissions and worktree, so it can inspect partial edits. Four inference failures in one assignment block the run. The `failovers` counter in `/team-stats` counts worker starts on the alternate provider.
+
+Recovery requires a running OpenCode process. There is no disk checkpoint for resuming a cancelled run or a process crash. Large conversations may exceed the alternate model's context window. Other agents, manually selected unrelated models and auxiliary requests such as title generation keep their own routing.
+
 ## What happens during a run
 
 1. Validate exclusive, repository-relative file lists. An empty list requests research only. Check the lead's `subagent`, `edit`, and `shell` permissions as applicable.
@@ -129,6 +146,7 @@ Without a fixed `check`, the lead must select an approval-gated preset for edits
 | `reportChars` | `1600` | 250–6000 characters per worker report |
 | `check` | unset | Fixed verification command as an argument array |
 | `pools` | unset | Provider IDs mapped to adaptive queue settings |
+| `failover` | `false` | Allow the two configured providers to cover outages |
 
 Worker step limits: scout 12, coder 35, reviewer 15, tester 20, lead-model rescue 40. The primary agent retains its own step limit. Assignment limits apply per run, with one active team per checkout in a plugin runtime. The capacity queue coordinates inference; checkout locks remain local to each runtime. Avoid editing the original checkout during a run.
 

@@ -14,7 +14,8 @@ import {
   type Sample,
 } from "./pressure.js"
 
-export class QueueTimeout extends Error {}
+export class CapacityError extends Error {}
+export class QueueTimeout extends CapacityError {}
 export type QueueStats = { queued: number; queueMs: number }
 type Ticket = { id: string; seen: number; active: boolean }
 type State = {
@@ -129,6 +130,7 @@ export type Admission = {
   signal: AbortSignal
   stats: QueueStats
   status: (reason: string) => Promise<void>
+  checkEndpoint?: () => Promise<void>
   directory?: string
 }
 
@@ -179,9 +181,14 @@ export async function withSlot<T>(options: Admission, run: () => Promise<T>): Pr
 
   try {
     let lastReason = ""
+    let nextCheck = started + interval
     for (;;) {
       signal.throwIfAborted()
       await refresh()
+      if (options.checkEndpoint && Date.now() >= nextCheck) {
+        await options.checkEndpoint()
+        nextCheck = Date.now() + interval
+      }
       signal.throwIfAborted()
       if (Date.now() >= deadline)
         throw new QueueTimeout(`Worker queue timed out: ${lastReason || "no fresh metrics"}`)

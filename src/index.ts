@@ -14,6 +14,7 @@ import {
 } from "./policy.js"
 import { newStats, runTeam, type Assignment } from "./workflow.js"
 import { withSlot } from "./queue.js"
+import { Failover, InferenceOffline, outage } from "./failover.js"
 
 const tool = "local_team"
 const presets: Record<string, string[]> = {
@@ -68,9 +69,15 @@ function workerModel(config: Settings, role: Assignment["role"]) {
   return role === "rescue" ? config.lead : role === "coder" ? config.worker : config.reader
 }
 
-async function worker(ctx: Plugin.Context, parentID: string, config: Settings, job: Assignment) {
+async function worker(
+  ctx: Plugin.Context,
+  parentID: string,
+  config: Settings,
+  job: Assignment,
+  model = workerModel(config, job.role),
+  interrupted = false,
+) {
   const { role, directory, files, prompt } = job
-  const model = workerModel(config, role)
   const signal = AbortSignal.any([job.signal, AbortSignal.timeout(config.timeout)])
   signal.throwIfAborted()
   // In 2.6.7 child sessions inherit the parent's directory, even with an explicit location.
@@ -93,17 +100,22 @@ async function worker(ctx: Plugin.Context, parentID: string, config: Settings, j
       role === "tester" || role === "reviewer"
         ? "First line must be exactly PASS or FAIL. Give specific evidence below it."
         : ""
+    const resume =
+      interrupted && files.length
+        ? "A previous session was interrupted. Inspect the current files first and continue from any existing edits.\n"
+        : ""
     signal.throwIfAborted()
     await ctx.session.prompt(
       {
         sessionID,
-        text: `ROLE:${role.toUpperCase()}\n${gate}\n${prompt}\nKeep the final report under ${config.report} characters.`,
+        text: `ROLE:${role.toUpperCase()}\n${gate}\n${resume}${prompt}\nKeep the final report under ${config.report} characters.`,
       },
       { signal },
     )
     await ctx.session.wait({ sessionID }, { signal })
     const messages = await ctx.session.context({ sessionID }, { signal })
     const answer = messages.findLast((m) => m.type === "assistant")
+    if (config.failover && answer?.error && outage(answer.error)) throw new InferenceOffline()
     if (!answer || answer.error || answer.finish !== "stop")
       throw new Error(`${role} did not finish: ${answer?.error?.type ?? answer?.finish ?? "no answer"}`)
     return answer.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n")
@@ -122,6 +134,8 @@ export default {
       { mode: Exclude<Mode, "solo">; id: string; goal: string; running?: boolean }
     >()
     const lifecycle = new AbortController()
+    const failover = config.failover ? new Failover(config, lifecycle.signal) : undefined
+    await failover?.register(ctx, leadAgents, prefix)
     await ctx.agent.transform((editor) => {
       for (const [role, steps] of Object.entries(roles)) {
         editor.update(prefix + role, (agent) => {
@@ -164,7 +178,8 @@ export default {
       })
     })
 
-    await ctx.session.hook("prompt", (event) => {
+    await ctx.session.hook("prompt", async (event) => {
+      await failover?.prompt(ctx, event.sessionID, leadAgents)
       // `opencode run` can send slash commands as plain text.
       const literal = /^\/(solo|team|swarm)\s+([\s\S]+)$/.exec(event.prompt.text)
       const forced = event.metadata?.localTeamMode ?? literal?.[1]
@@ -198,8 +213,8 @@ export default {
       const id = last?.metadata?.localTeamID
       if (
         !leadAgents.has(event.agent) ||
-        model.providerID !== config.lead.providerID ||
-        model.id !== config.lead.id ||
+        ((model.providerID !== config.lead.providerID || model.id !== config.lead.id) &&
+          !(await failover?.manages(ctx, sessionID, model))) ||
         (mode !== "team" && mode !== "swarm") ||
         typeof id !== "string" ||
         !last ||
@@ -290,18 +305,19 @@ export default {
               }
             },
             worker: (job: Assignment) => {
-              const pool = config.pools.get(workerModel(config, job.role).providerID)
+              const model = workerModel(config, job.role)
+              const admission = {
+                signal: job.signal,
+                stats,
+                status: (reason: string) => context.progress({ status: `${job.role}: ${reason}` }),
+              }
+              if (failover)
+                return failover.dispatch(model, admission, (selected, interrupted) =>
+                  worker(ctx, sessionID, config, job, selected, interrupted),
+                )
+              const pool = config.pools.get(model.providerID)
               const execute = () => worker(ctx, sessionID, config, job)
-              if (!pool) return execute()
-              return withSlot(
-                {
-                  pool,
-                  signal: job.signal,
-                  stats,
-                  status: (reason) => context.progress({ status: `${job.role}: ${reason}` }),
-                },
-                execute,
-              )
+              return pool ? withSlot({ ...admission, pool }, execute) : execute()
             },
             check:
               argv &&

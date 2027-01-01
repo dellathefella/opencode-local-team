@@ -52,7 +52,7 @@ async function git(cwd, ...args) {
   ).stdout
 }
 
-async function makeFixture({ withPlugin, baseUrl }) {
+async function makeFixture({ withPlugin, baseUrl, secondUrl }) {
   const root = await mkdtemp(path.join(tmpdir(), "opencode-local-team-smoke-"))
   const home = path.join(root, "home")
   const xdg = {
@@ -109,6 +109,13 @@ async function makeFixture({ withPlugin, baseUrl }) {
       },
     }
     config.plugins = [{ package: REPO_ROOT, options: { ...PLUGIN_OPTIONS, pools } }]
+    if (secondUrl) {
+      config.providers.mock.package = "aisdk:@ai-sdk/openai-compatible"
+      config.providers.alt = { ...config.providers.mock, name: "Alternate", settings: { baseURL: secondUrl } }
+      pools.alt = { ...pools.mock, url: new URL("/metrics", secondUrl).href }
+      pools.mock.maxWorkers = 1
+      Object.assign(config.plugins[0].options, { failover: true, worker: "alt/worker" })
+    }
   }
   await mkdir(path.join(xdg.config, "opencode"), { recursive: true })
   await writeFile(path.join(xdg.config, "opencode", "opencode.json"), JSON.stringify(config, null, 2))
@@ -128,11 +135,20 @@ async function makeFixture({ withPlugin, baseUrl }) {
   return { root, home, xdg, project, env }
 }
 
-function runOpencode({ project, env, prompt, model }) {
+function runOpencode({ project, env, prompt, model, fixedTitle }) {
   return new Promise((resolve) => {
     const child = spawn(
       OPENCODE_BIN,
-      ["run", "--standalone", "--format", "json", "--auto", "--model", model, prompt],
+      [
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--auto",
+        ...(model ? ["--model", model] : []),
+        ...(fixedTitle ? ["--title", "Smoke"] : []),
+        prompt,
+      ],
       { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] },
     )
     let stdout = "",
@@ -369,6 +385,67 @@ async function testPlugin() {
   })
 }
 
+async function testFailover(scenario) {
+  const [lead, worker] = [createMockServer(), createMockServer()]
+  let fixture
+  try {
+    await Promise.all([lead, worker].map((s) => new Promise((r) => s.once("listening", r))))
+    lead.idle = worker.idle = true
+    if (scenario === "offline lead") lead.healthy = () => false
+    if (scenario === "offline worker") worker.healthy = () => false
+    if (scenario === "both offline") {
+      lead.healthy = () => false
+      worker.healthy = () => worker.healthChecks >= 3
+    }
+    if (scenario === "lead retry") lead.reject = () => true
+    if (scenario === "lost lead after review") lead.reject = (_, decision) => decision.content === "FINISHED"
+    if (scenario === "interrupted writer") worker.reject = (_, decision) => decision.content === "DONE"
+    fixture = await makeFixture({
+      withPlugin: true,
+      baseUrl: mockBaseUrl(lead),
+      secondUrl: mockBaseUrl(worker),
+    })
+    const result = await runOpencode({
+      ...fixture,
+      fixedTitle: true,
+      prompt: PROMPT,
+      model: scenario === "offline lead" ? undefined : "mock/lead",
+    })
+    check(
+      result.code === 0 &&
+        result.stdout.includes("Applied reviewed, tested edits") &&
+        result.stdout.includes("FINISHED"),
+      `${scenario}: ${result.stdout.slice(-2000)} ${result.stderr.slice(-500)}`,
+    )
+    const all = [...lead.requests, ...worker.requests]
+    check(all.filter((r) => r.decision.name === "edit").length === 1, "duplicate or missing edit")
+    check(all.filter((r) => r.decision.content === "PASS").length === 2, "missing review")
+    check(all.filter((r) => r.decision.name === "local_team").length === 1, "duplicate or missing plan")
+    if (scenario === "offline worker")
+      check(!worker.requests.length && lead.scrapes > 0, "expected serial lead")
+    else if (scenario === "lost lead after review")
+      check(
+        lead.rejected === 1 && worker.requests.some((r) => r.decision.content === "FINISHED"),
+        "missing fallback summary",
+      )
+    else if (scenario === "interrupted writer") {
+      check(
+        worker.rejected === 1 && lead.requests.some((r) => r.decision.content === "DONE"),
+        "writer did not switch",
+      )
+      check(lead.scrapes > 0 && worker.scrapes > 0, "missing admission check")
+    } else {
+      check(!lead.requests.length && worker.scrapes > 0, "expected alternate lead")
+      check(lead.rejected === Number(scenario === "lead retry"), "unexpected failed lead calls")
+    }
+    console.log(`PASS failover (${scenario})`)
+  } finally {
+    lead.close()
+    worker.close()
+    if (fixture && !KEEP) await rm(fixture.root, { recursive: true, force: true })
+  }
+}
+
 async function main() {
   const version = await execFileP(OPENCODE_BIN, ["--version"]).catch((e) => ({
     stdout: `unknown (${e.message})`,
@@ -382,6 +459,16 @@ async function main() {
     await testBasic()
     await testPlugin()
   }
+  if (MODE === "plugin" || MODE === "all")
+    for (const scenario of [
+      "offline lead",
+      "offline worker",
+      "lead retry",
+      "lost lead after review",
+      "interrupted writer",
+      "both offline",
+    ])
+      await testFailover(scenario)
   console.log("smoke: all requested scenarios passed")
 }
 
