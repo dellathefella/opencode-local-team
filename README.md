@@ -1,0 +1,97 @@
+# OpenCode Local Team
+
+Use a strong local model as the lead and a second model for parallel coding work in [OpenCode V2](https://opencode.ai/docs/build/plugins/server). The lead breaks a request into assignments. The plugin runs the workers, checks their combined patch, and leaves successful edits **unstaged** for you to inspect.
+
+Tested with OpenCode **2.6.7** on Linux, including a DeepSeek Lossless lead and Muse Glimmer workers on separate servers. The plugin uses OpenCode model IDs. It has no built-in endpoints, credentials, or telemetry service.
+
+## Install from source
+
+Use Node.js 22+, npm, Git, and OpenCode 2.6.7. Configure two tool-capable models in OpenCode and verify that each works independently.
+
+```sh
+git clone https://github.com/dellathefella/opencode-local-team.git
+cd opencode-local-team
+npm ci
+npm run build
+npm test
+npm run smoke
+```
+
+Add the following entry to the existing `plugins` array in **global** `~/.config/opencode/opencode.json(c)`. Replace the path and both example model IDs. Keep the build outside the repositories you intend to work on. Temporary worktrees need access to the same global plugin and provider configuration.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-local-team",
+      "options": {
+        "lead": "local/deepseek",
+        "worker": "local/muse",
+        "auto": true,
+        "teamSize": 4,
+        "swarmSize": 8
+      }
+    }
+  ]
+}
+```
+
+OpenCode watches the configuration. Use `/reload` if needed. Select the lead model in a top-level **Build** session or an agent named `deepseek`. Run from a clean Git checkout with an initial commit. Try a read-only task first:
+
+```text
+/team Review the parser and test suite. Report the three most important missing cases.
+```
+
+Remove the plugin entry to uninstall. To update, pull the source, run `npm ci` and rebuild.
+
+## Routing
+
+| Request | Behavior |
+| --- | --- |
+| `/solo <task>` | Normal lead tools and existing OpenCode permissions. Skips the team controller. |
+| `/team <task>` | Up to `teamSize` independent assignments. |
+| `/swarm <task>` | Up to `swarmSize` assignments, useful for repository-wide analysis. |
+| `/team-stats` | Ask the model to summarize the latest run's counters for this session. |
+
+The mode applies to one request. The registered task commands select the configured lead model, which remains selected. A literal `/team`, `/swarm` or `/solo` prefix in `opencode run` also works when the lead is already selected.
+
+Automatic routing uses conservative English matching. For example, “Implement a feature across the parser and CLI” selects team mode, “Review the entire codebase” selects swarm, and “Fix this typo” stays direct. Plan, other models, and child sessions keep their normal workflow. Set `auto` to `false` to use only explicit commands.
+
+The lead can inspect files and ask questions. In team mode, `local_team` is its only implementation tool. OpenCode still controls model turns: a lead can answer with text or ask for clarification without submitting a plan. A run starts when the lead calls the tool with a valid plan. Routing is a convenience, not an authorization boundary.
+
+## What happens during a run
+
+1. Validate exclusive, repository-relative file lists. An empty list requests research only. Check the lead's `subagent`, `edit`, and `shell` permissions as applicable.
+2. Run one read-only scout per assignment. Research-only runs return their reports here.
+3. Give each writer a detached Git worktree at the original commit. Writers have read tools and edit permission for their assigned files. The controller rejects unexpected changes.
+4. Combine the patches in another disposable worktree. Separate reviewer and tester sessions must each return `PASS` on their first line. The tester assesses coverage; the controller executes the test command.
+5. On an implementation, review, or test failure, retry the writing round once with feedback. On the last attempt, run writers sequentially on the lead model. Each candidate goes through both reviews and testing. Missing permissions, unavailable scouts, and changed original checkouts block the run.
+6. Verify the reviewed patch is unchanged, recheck the original HEAD and clean status, then run `git apply --check` and `git apply`. Inspect with `git diff` and `git status`. New files are untracked. The plugin never commits or pushes.
+
+Worker sessions are temporary. OpenCode 2.6.7 gives children their parent's directory, so worktree jobs use separate sessions with explicit locations and permission rules. Each session's directory is checked before prompting. Stop the tool in OpenCode to request cancellation. The controller drains work and cleans up before returning; an apply already in progress can finish. After a server crash, inspect `git worktree list` for abandoned worktrees.
+
+## Verification and limits
+
+**Use trusted repositories and checks.** Worktrees isolate edits, but Git hooks and test commands can execute project code with your account's filesystem, network, and environment access. Tests run against model-generated changes. Review approval requests carefully, especially with auto-approval enabled. Worker prompts, diffs, and error excerpts go to the providers you configure.
+
+Without a fixed `check`, the lead must select an approval-gated preset for edits: `node` (`node --test`), `npm` (`npm test`), `python` (`python3 -m pytest -q`), `go` (`go test ./...`) or `rust` (`cargo test`). To use a trusted custom command, add e.g. `"check": ["node", "scripts/verify.mjs"]` to plugin options. It runs directly as an argument array in the combined worktree and follows your shell permissions. A global fixed check applies to **every** project. Dependencies in ignored directories such as `node_modules` are absent from fresh worktrees. Choose a check that works from a fresh checkout.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `lead`, `worker` | required | OpenCode `provider/model` IDs, optionally `#variant` |
+| `reader` | `worker` | Model for scouting, review, and coverage assessment |
+| `auto` | `true` | Enable automatic classification |
+| `teamSize` | `4` | 1–6 assignments per team run |
+| `swarmSize` | `8` | `teamSize`–16 assignments per swarm |
+| `timeoutSeconds` | `600` | 10–3600 seconds per worker or check |
+| `reportChars` | `1600` | 250–6000 characters per worker report |
+| `check` | unset | Fixed verification command as an argument array |
+
+Worker step limits: scout 12, coder 35, reviewer 15, tester 20, lead-model rescue 40. The primary agent retains its own step limit. Limits apply per run, with one active team per checkout in a plugin runtime. Separate servers do not share locks. Avoid editing the original checkout during a run.
+
+Use small text changes: at most 12 files per assignment and 48,000 bytes per combined diff. Binary files, symlink targets, renames, special paths, and dirty checkouts are unsupported for team edits. Use `/solo` for these cases. Plugin storage retains a completion marker per attempted run and the latest session counters (outcome, time, tasks, calls, retries, escalations, reviews, checks). OpenCode has its own session history.
+
+## Development
+
+`npm run check` type-checks the plugin. `npm test` exercises routing, permissions, worktrees, retries, cancellation, and application with temporary Git repositories. `npm run smoke` builds and runs the installed OpenCode CLI against a [loopback mock provider](smoke/README.md), including solo and a complete team edit. No model downloads are needed.
